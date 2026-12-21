@@ -1,0 +1,64 @@
+# syntax=docker/dockerfile:1
+###############################################################################
+# God's Eye View — production image for the quashicorp k3s cluster (linux/arm64).
+#
+# Upstream's own `Dockerfile` runs the dev server against a bind-mounted
+# checkout (compose.yaml). This one bakes the production bundle instead and
+# serves it with `vite preview`: the /api/* provider proxies are Vite plugins
+# that also register configurePreviewServer, so preview serves the bundle AND
+# the API routes, while the key panel (POWER UP) and the dev-only plugins stay
+# out. It lives under its own name so syncing upstream never conflicts with
+# theirs; `Dockerfile.quashicorp.dockerignore` beside it replaces the root
+# `.dockerignore` for this build.
+#
+# Build (native arm64 on Apple Silicon), from the repo root:
+#   docker buildx build --platform linux/arm64 -f Dockerfile.quashicorp \
+#     --build-arg CESIUM_ION_TOKEN="$CESIUM_ION_TOKEN" \
+#     -t rpiworker3.taild18ffe.ts.net:32000/gods-eye-view:<YYYYMMDD>-<sha7> --push .
+#
+# The two browser keys (GOOGLE_MAPS_API_KEY, CESIUM_ION_TOKEN) are compiled into
+# the bundle via Vite `define`, so changing them means a rebuild. Every other
+# provider key is read from process.env at request time (runtime Secret).
+#
+# Runtime env the cluster must set (ConfigMap): GEV_ALLOWED_HOSTS=<public host>
+# (binding 0.0.0.0 no longer admits arbitrary Host headers) and
+# GEV_TRUSTED_PROXY_IPS=<ingress proxy addresses> (otherwise the key- and
+# quota-spending routes refuse every proxied request).
+###############################################################################
+# Same Node as upstream CI and its Dockerfile (package.json engines), by digest.
+FROM node:24.22.2-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c
+
+WORKDIR /app
+
+# Puppeteer is only used by the QA scripts; skip its Chromium download.
+ENV PUPPETEER_SKIP_DOWNLOAD=1
+
+# Browser-side keys, baked at build. Empty = keyless (Esri imagery, OSM fallback).
+ARG GOOGLE_MAPS_API_KEY=""
+ARG CESIUM_ION_TOKEN=""
+
+# vite, vite-plugin-cesium and ws are devDependencies but required at runtime.
+# Never `--omit=dev` and never set NODE_ENV=production before this step.
+COPY package.json package-lock.json ./
+RUN npm ci --include=dev && npm cache clean --force
+
+COPY . .
+
+RUN GOOGLE_MAPS_API_KEY="$GOOGLE_MAPS_API_KEY" CESIUM_ION_TOKEN="$CESIUM_ION_TOKEN" npm run build \
+ && rm -rf node_modules/.vite-build \
+ && mkdir -p .gev-cache .gev-logs \
+ && chown -R node:node .gev-cache .gev-logs
+
+# Bind every interface inside the pod. This does not widen the Host allowlist:
+# public names come only from GEV_ALLOWED_HOSTS (build/allowedHosts.js).
+ENV HOST=0.0.0.0 \
+    PORT=4173
+
+USER node
+EXPOSE 4173
+
+# node as PID 1 (npm would swallow SIGTERM). PORT does not reach `vite preview`,
+# so the port is passed explicitly. `--configLoader native` imports
+# vite.config.js directly instead of bundling it into node_modules/.vite-temp,
+# so the pod can run with readOnlyRootFilesystem.
+CMD ["node", "node_modules/vite/bin/vite.js", "preview", "--configLoader", "native", "--host", "0.0.0.0", "--port", "4173", "--strictPort"]
